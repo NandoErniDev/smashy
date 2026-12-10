@@ -1,553 +1,921 @@
+/* =========================================================
+   Police, traffic, projectiles, endgame threats
+   ========================================================= */
 import * as THREE from 'three';
-import { angleDiff, clamp, lerp, pick } from './config.js';
-import { Car } from './entities.js';
+import { buildVehicleMesh, buildCharacter, animateCharacter } from './vehicles.js';
+import { clamp, angleDiff, pick } from './config.js';
 
-const tmpV = new THREE.Vector3();
+const dummy = new THREE.Object3D();
 
-function dist2(ax, az, bx, bz) { return Math.hypot(ax - bx, az - bz); }
+function chaseInput(car, tx, tz, o = {}) {
+  const dx = tx - car.x, dz = tz - car.z;
+  const dist = Math.hypot(dx, dz);
+  const desired = Math.atan2(dx, dz);
+  const diff = angleDiff(car.heading, desired);
+  let steer = clamp(diff * 2.4, -1, 1);
+  let throttle = dist > (o.stopDist || 6) ? 1 : 0.15;
+  let handbrake = false;
+  if (Math.abs(diff) > 1.25 && car.speed > 18) { throttle = 0.15; handbrake = car.speed > 26; }
+  if (dist < 14 && car.speed > 22) throttle = -0.4;
+  return { steer, throttle, handbrake };
+}
 
+function randomAround(game, cx, cz, minD, maxD, waterOk = false, solidCheck = true) {
+  for (let k = 0; k < 14; k++) {
+    const a = Math.random() * Math.PI * 2;
+    const d = minD + Math.random() * (maxD - minD);
+    const x = clamp(cx + Math.cos(a) * d, -game.world.half + 40, game.world.half - 40);
+    const z = clamp(cz + Math.sin(a) * d, -game.world.half + 40, game.world.half - 40);
+    if (!waterOk && game.world.isWater(x, z)) continue;
+    if (solidCheck) {
+      let bad = false;
+      for (const s of game.world.nearestSolids(x, z, 5)) {
+        if (Math.abs(x - s.x) < s.hw + 4 && Math.abs(z - s.z) < s.hd + 4) { bad = true; break; }
+      }
+      if (bad) continue;
+      if (!game.world.isWater(x, z)) {
+        // avoid landing inside props
+        const props = game.world.nearestProps(x, z, 3.5);
+        if (props.length) continue;
+      }
+    }
+    return { x, z };
+  }
+  return { x: cx + 100, z: cz + 100 };
+}
+
+/* =========================================================
+   Police manager
+   ========================================================= */
 export class PoliceManager {
   constructor(game) {
     this.game = game;
-    this.stars = 0;
-    this.units = [];
+    this.cars = [];
     this.cops = [];
-    this.shells = [];
-    this.bombs = [];
-    this.ufos = [];
+    this.helis = [];
+    this.projectiles = [];
     this.mines = [];
-    this.spawnTimer = 1.5;
-    this.blockTimer = 9;
-    this.airTimer = 8;
-    this.ufoTimer = 22;
-    this.mineTimer = 10;
-    this.killScore = 0;
+    this.ufos = [];
+    this.bombers = [];
+    this.bombs = [];
+    this.spawnTimer = 0.5;
+    this.roadblockTimer = 6;
+    this.dropTimer = 4;
+    this.mineTimer = 2;
+    this.bomberTimer = 8;
+    this.alienTimer = 5;
+    this.nearestSiren = 999;
+    this.copPressure = 0;
+    this.maxCops = 8;
+    this.tmpVec = new THREE.Vector3();
   }
 
-  setStars(s) { this.stars = Math.max(1, Math.min(9, s)); }
-
-  get playerPos() {
-    const g = this.game;
-    if (g.playerCar) return g.playerCar;
-    if (g.player) return g.player;
-    return { x: 0, z: 0 };
-  }
-  get playerInWater() {
-    const p = this.playerPos;
-    return this.game.world.isWater(p.x, p.z);
-  }
-
-  spawnDirection(dist = 170) {
-    const p = this.playerPos;
-    for (let k = 0; k < 20; k++) {
-      const a = Math.random() * Math.PI * 2;
-      const x = p.x + Math.cos(a) * dist, z = p.z + Math.sin(a) * dist;
-      if (!this.game.world.isWater(x, z)) return { x, z, a };
-    }
-    return { x: p.x + dist, z: p.z, a: 0 };
+  get targetCounts() {
+    const s = this.game.stars;
+    const onWater = this.game.playerOnWater;
+    return {
+      cars: Math.min(8, 1 + Math.ceil(s * 0.85)),
+      swat: s >= 3 ? Math.min(2, Math.floor((s - 1) / 2)) : 0,
+      humvee: s >= 5 ? Math.min(2, s - 4) : 0,
+      tanks: s >= 7 ? (s >= 9 ? 2 : 1) : 0,
+      boats: onWater ? (s >= 2 ? 2 : 1) : 0,
+      helis: s >= 4 ? 1 : 0,
+      ufos: s >= 10 ? (this.game.alienWaves > 2 ? 2 : 1) : 0,
+    };
   }
 
-  spawnUnit(defId, opts = {}) {
-    const p = this.spawnDirection(opts.dist || 180);
-    return this.game.makeCar(defId, {
-      x: opts.x ?? p.x, z: opts.z ?? p.z, heading: opts.heading ?? p.a,
-      police: true, ai: opts.ai || 'police', enterable: true,
-      healthMul: 1 + Math.max(0, this.stars - 3) * 0.16,
-    });
+  aliveCount(types) {
+    return this.cars.filter((c) => c.alive && types.includes(c.defId)).length;
   }
 
-  update(dt, time) {
-    const p = this.playerPos;
-    const stars = this.stars;
-    this.spawnTimer -= dt;
-    this.blockTimer -= dt;
-    this.airTimer -= dt;
-    this.ufoTimer -= dt;
-    this.mineTimer -= dt;
-    const maxUnits = 2 + Math.floor(stars * 1.5);
-    const groundUnits = this.units.filter((u) => !u.destroyed && u.kind !== 'heli' && !u.inWater && u.defId !== 'policeboat');
-    if (this.spawnTimer <= 0 && groundUnits.length < maxUnits) {
-      this.spawnTimer = Math.max(0.7, 2.6 - stars * 0.2);
-      const roll = Math.random();
-      if (this.playerInWater) {
-        if (stars >= 2) this.spawnBoat();
-      } else if (stars >= 7 && roll < 0.22) this.spawnUnit('humvee');
-      else if (stars >= 6 && roll < 0.42) this.spawnUnit('tank');
-      else if (stars >= 4 && roll < 0.55) this.spawnUnit('swat');
-      else if (stars >= 3 && roll < 0.8) this.spawnUnit('interceptor');
-      else this.spawnUnit('patrol');
-    }
-    if (stars >= 2 && this.playerInWater && groundUnits.length < maxUnits && Math.random() < dt * 0.5) this.spawnBoat();
-    if (stars >= 3 && this.blockTimer <= 0) {
-      this.blockTimer = Math.max(5, 14 - stars);
-      this.roadblock();
-    }
-    if (stars >= 4 && this.airTimer <= 0) {
-      this.airTimer = Math.max(9, 20 - stars * 1.4);
-      const heli = this.spawnUnit('heli', { dist: 210 });
-      heli.altitude = 30;
-      heli.y = 30;
-      heli.drops = 0;
-      this.units.push(heli);
-    }
-    if (stars >= 6 && this.mineTimer <= 0) {
-      this.mineTimer = Math.max(6, 14 - stars);
-      this.dropMine();
-    }
-    if (stars >= 7 && this.ufoTimer <= 0) {
-      this.ufoTimer = Math.max(10, 24 - stars * 1.5);
-      this.spawnUfo();
-    }
-    if (stars >= 7 && Math.random() < dt * 0.06 * (stars - 5)) this.spawnBomber();
-    this.updateUnits(dt, time, p);
-    this.updateCops(dt, p);
-    this.updateShells(dt);
-    this.updateBombs(dt);
-    this.updateUfos(dt, time);
-    this.updateMines(dt, p);
-    this.units = this.units.filter((u) => !u.destroyed);
-  }
-
-  updateUnits(dt, time, p) {
-    for (const car of this.units) {
-      if (car.destroyed) continue;
-      if (car.kind === 'heli') { this.pilotHeli(car, dt, p); continue; }
-      if (car.kind === 'boat') { this.pilotBoat(car, dt, p); continue; }
-      this.pilotGround(car, dt, p);
-    }
-  }
-
-  steerTo(car, tx, tz) {
-    const desired = Math.atan2(tx - car.x, tz - car.z);
-    return clamp(angleDiff(desired, car.heading) * 2.2, -1, 1);
-  }
-
-  pilotGround(car, dt, p) {
-    const d = dist2(car.x, car.z, p.x, p.z);
-    car.aiStuck = car.aiStuck || 0;
-    if (car.speed < 2.5) car.aiStuck += dt; else car.aiStuck = Math.max(0, car.aiStuck - dt * 2);
-    let input = { throttle: 1, steer: 0 };
-    if (car.speed > (car.stats.speed * 0.92)) input.throttle = 0.25;
-    const tx = p.x, tz = p.z;
-    if (car.aiStuck > 0.9) {
-      input.throttle = -1; input.steer = car.aiStuck % 2 < 1 ? -1 : 1;
-      if (car.aiStuck > 2.4) car.aiStuck = 0;
-    } else {
-      input.steer = this.steerTo(car, tx, tz);
-      const lookAheadX = car.x + Math.sin(car.heading) * 12, lookAheadZ = car.z + Math.cos(car.heading) * 12;
-      if (this.game.world.isWater(lookAheadX, lookAheadZ) && d < 60) { input.throttle = -1; input.steer *= -1; }
-      if (d < 26 && car.def.type === 'SWAT') {
-        input.throttle = 0.2;
-        if (Math.random() < dt * 1.4) this.game.spawnCop({ x: car.x + (Math.random() - 0.5) * 2, z: car.z + (Math.random() - 0.5) * 2 });
-      }
-    }
-    car.update(dt, input, performance.now() / 1000);
-    if (car.defId === 'tank' && d < 120 && Math.random() < dt * 0.65) this.fireShell(car, p);
-    if (car.enterable && d < 24 && this.game.player && !this.game.playerCar) {
-      if (Math.random() < dt * 0.4) this.game.spawnCop({ x: car.x, z: car.z });
-    }
-  }
-
-  pilotBoat(car, dt, p) {
-    const d = dist2(car.x, car.z, p.x, p.z);
-    let input = { throttle: 1, steer: this.steerTo(car, p.x, p.z) };
-    if (car.speed > car.stats.speed * 0.9) input.throttle = 0.4;
-    const nx = car.x + Math.sin(car.heading) * 16, nz = car.z + Math.cos(car.heading) * 16;
-    if (!this.game.world.isWater(nx, nz) && d < 120) input.steer = -input.steer;
-    car.update(dt, input, performance.now() / 1000);
-  }
-
-  pilotHeli(car, dt, p) {
-    const d = dist2(car.x, car.z, p.x, p.z);
-    car.heading = lerp(car.heading, Math.atan2(p.x - car.x, p.z - car.z), Math.min(1, dt * 1.2));
-    const desiredAlt = this.playerInWater ? 22 : 26;
-    car.y = lerp(car.y, desiredAlt, Math.min(1, dt * 0.6));
-    const fx = Math.sin(car.heading), fz = Math.cos(car.heading);
-    let fwd = car.forwardSpeed;
-    if (d > 70) fwd = Math.min(car.stats.speed, fwd + 26 * dt);
-    else if (d < 40) fwd = Math.max(-8, fwd - 34 * dt);
-    car.vx = fx * fwd; car.vz = fz * fwd;
-    car.x += car.vx * dt; car.z += car.vz * dt;
-    car.airborne = true;
-    car.steerVisual = lerp(car.steerVisual, 0, dt);
-    car.group.position.set(car.x, car.y + 0.05, car.z);
-    car.group.rotation.y = car.heading;
-    if (car.group.userData.rotor) car.group.userData.rotor.rotation.y += dt * 26;
-    if (car.group.userData.tailRotor) car.group.userData.tailRotor.rotation.x += dt * 30;
-    car.drops = car.drops || 0;
-    car.dropTimer = (car.dropTimer || 4) - dt;
-    if (d < 60 && car.dropTimer <= 0 && car.drops < 3 && !this.playerInWater) {
-      car.dropTimer = 6.5; car.drops++;
-      this.game.spawnCop({ x: car.x + (Math.random() - 0.5) * 8, z: car.z + (Math.random() - 0.5) * 8 });
-      this.game.toast('SWAT wird abgesetzt!', 'warn');
-    }
-    if (this.stars >= 6 && d < 50 && Math.random() < dt * 1.2) this.fireShell(car, p, true);
-    const limit = this.game.world.half - 20;
-    car.x = clamp(car.x, -limit, limit); car.z = clamp(car.z, -limit, limit);
-  }
-
-  spawnBoat() {
-    const p = this.playerPos;
-    const options = [];
-    for (let k = 0; k < 12; k++) {
-      const a = Math.random() * Math.PI * 2, d = 150 + Math.random() * 120;
-      if (this.game.world.isWater(p.x + Math.cos(a) * d, p.z + Math.sin(a) * d)) options.push({ x: p.x + Math.cos(a) * d, z: p.z + Math.sin(a) * d, a });
-    }
-    if (!options.length) return null;
-    const o = pick(options);
-    const boat = this.game.makeCar('policeboat', { x: o.x, z: o.z, heading: o.a, police: true, ai: 'police', enterable: true });
-    this.units.push(boat);
-    return boat;
-  }
-
-  roadblock() {
-    const p = this.playerPos;
-    const car = this.game.playerCar;
-    if (!car) return;
-    const dirX = Math.sin(car.heading), dirZ = Math.cos(car.heading);
-    const dist = 160 + Math.random() * 60;
-    const cx = p.x + dirX * dist, cz = p.z + dirZ * dist;
-    if (this.game.world.isWater(cx, cz)) return;
-    const heading = car.heading + Math.PI / 2;
-    for (let k = -1; k <= 1; k++) {
-      const x = cx + Math.cos(heading) * k * 13, z = cz - Math.sin(heading) * k * 13;
-      if (this.game.world.isWater(x, z)) continue;
-      const unit = this.game.makeCar(k === 0 ? 'swat' : 'patrol', { x, z, heading: car.heading + (k === 0 ? 0 : 0.5), police: true, ai: 'police', parked: k === 0 });
-      this.units.push(unit);
-    }
-    this.game.toast('Straßensperre!', 'warn');
-    setTimeout(() => {
-      for (let k = 0; k < 2; k++) this.game.spawnCop({ x: cx + (Math.random() - 0.5) * 16, z: cz + (Math.random() - 0.5) * 16 });
-    }, 500);
-  }
-
-  spawnCop(pos, opts = {}) {
-    return this.game.spawnCop(pos, opts);
-  }
-
-  updateCops(dt, p) {
-    for (const cop of this.game.cops) {
-      if (!cop.alive) continue;
-      const d = dist2(cop.x, cop.z, p.x, p.z);
-      const target = this.game.player || p;
-      if (this.game.player) {
-        const dx = target.x - cop.x, dz = target.z - cop.z;
-        const len = Math.hypot(dx, dz) || 1;
-        const sp = cop.speed = d > 26 ? 7.4 : 5;
-        cop.x += (dx / len) * sp * dt; cop.z += (dz / len) * sp * dt;
-        cop.heading = Math.atan2(dx, dz);
-        cop.stride += dt * 11;
-        cop.group.position.set(cop.x, 0, cop.z);
-        cop.group.rotation.y = cop.heading;
-        cop.updateWalk?.(dt);
-        if (d < 2.6) {
-          cop.attackTimer = (cop.attackTimer || 0) - dt;
-          if (cop.attackTimer <= 0) { cop.attackTimer = 0.8; this.game.player.damage(9); this.game.audio?.hit(); this.game.shake(0.16); }
-        }
-      } else if (this.game.playerCar) {
-        cop.shootTimer = (cop.shootTimer || 2) - dt;
-        if (d < 38) {
-          cop.heading = Math.atan2(p.x - cop.x, p.z - cop.z);
-          cop.group.rotation.y = cop.heading;
-          if (cop.shootTimer <= 0) {
-            cop.shootTimer = 1.1 + Math.random() * 0.7;
-            this.game.audio?.shoot();
-            this.game.fx.muzzle(cop.x, 1.1, cop.z);
-            this.game.playerCar.damage(2.5 + this.stars * 0.4, 'cop');
-            this.game.fx.sparks(p.x + (Math.random() - 0.5) * 1.5, 0.9, p.z + (Math.random() - 0.5) * 1.5, 4);
-          }
-        } else if (d < 160) {
-          const dx = p.x - cop.x, dz = p.z - cop.z, len = Math.hypot(dx, dz) || 1;
-          cop.x += (dx / len) * 5.6 * dt; cop.z += (dz / len) * 5.6 * dt;
-          cop.heading = Math.atan2(dx, dz); cop.stride += dt * 9;
-          cop.group.position.set(cop.x, 0, cop.z); cop.group.rotation.y = cop.heading;
-        }
-      }
-      if (d > 320) this.game.removeCop(cop);
-    }
-  }
-
-  carryCop(cop) { this.cops.push(cop); }
-
-  fireShell(car, p, air = false) {
-    const from = new THREE.Vector3(car.x, car.y + (air ? 1 : 1.3), car.z);
-    const to = new THREE.Vector3(p.x + (Math.random() - 0.5) * 6, 0.8, p.z + (Math.random() - 0.5) * 6);
-    const dir = to.clone().sub(from).normalize();
-    const shell = { mesh: null, x: from.x, y: from.y, z: from.z, vx: dir.x * 96, vy: air ? dir.y * 96 : 12, vz: dir.z * 96, life: 4, tank: car };
-    shell.mesh = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.4, 1.1), new THREE.MeshLambertMaterial({ color: 0xffcf40, emissive: 0xff6a00, emissiveIntensity: 0.6 }));
-    shell.mesh.position.copy(from); this.game.scene.add(shell.mesh);
-    this.shells.push(shell);
-    this.game.audio?.shoot();
-    this.game.fx.muzzle(from.x, from.y, from.z);
-  }
-
-  updateShells(dt) {
-    const target = this.game.playerCar || this.game.player;
-    for (const s of this.shells) {
-      s.life -= dt;
-      if (!s.vy) { s.vy = -2; }
-      s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt;
-      s.vy -= 1.5 * dt;
-      s.mesh.position.set(s.x, s.y, s.z);
-      if (target && dist2(s.x, s.z, target.x, target.z) < 3.2 && Math.abs(s.y - 0.7) < 2.5) {
-        target.damage ? target.damage(24, 'shell') : this.game.playerCar?.damage(24, 'shell');
-        this.game.fx.explode(s.x, s.y, s.z, 0.9); this.game.audio?.explosion(0.7);
-        this.game.shake(0.35); s.life = 0;
-      }
-      if (s.y < 0.1) { this.game.fx.explode(s.x, 0.2, s.z, 0.55); s.life = 0; }
-    }
-    for (const s of this.shells) if (s.life <= 0) { this.game.scene.remove(s.mesh); s.mesh.geometry.dispose(); s.mesh.material.dispose(); }
-    this.shells = this.shells.filter((s) => s.life > 0);
-  }
-
-  spawnBomber() {
-    const p = this.playerPos;
-    const a = Math.random() * Math.PI * 2;
-    const start = { x: p.x + Math.cos(a) * 500, z: p.z + Math.sin(a) * 500 };
-    const mesh = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 14), new THREE.MeshLambertMaterial({ color: 0x5b6470, flatShading: true }));
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(24, 1, 5), new THREE.MeshLambertMaterial({ color: 0x6c7683, flatShading: true }));
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(8, 3.5, 1.4), new THREE.MeshLambertMaterial({ color: 0x5b6470, flatShading: true }));
-    tail.position.set(0, 1.4, 6.4); body.add(wing); body.add(tail); mesh.add(body);
-    mesh.position.set(start.x, 70, start.z); this.game.scene.add(mesh);
-    const dir = { x: p.x - start.x, z: p.z - start.z };
-    const len = Math.hypot(dir.x, dir.z) || 1;
-    const bomber = { mesh, x: start.x, z: start.z, y: 70, dirX: dir.x / len, dirZ: dir.z / len, life: 16, dropped: 0, dropTimer: 1.2 };
-    mesh.lookAt(start.x + dir.x, 70, start.z + dir.z);
-    this.bombers = this.bombers || []; this.bombers.push(bomber);
-    this.game.toast('BOMBER IM ANFLUG!', 'warn');
-  }
-
-  updateBombs(dt) {
-    for (const b of this.bombs) {
-      b.vy -= 24 * dt; b.y += b.vy * dt; b.mesh.position.y = b.y;
-      if (b.y <= 0.4 && !b.done) {
-        b.done = true;
-        this.game.fx.explode(b.x, 0.3, b.z, 3);
-        this.game.audio?.explosion(1.1); this.game.shake(0.5);
-        const target = this.game.playerCar || this.game.player;
-        if (target && dist2(b.x, b.z, target.x, target.z) < 15) {
-          this.game.playerCar ? this.game.playerCar.damage(34, 'bomb') : target.damage?.(26);
-        }
-      }
-    }
-    this.bombs = this.bombs.filter((b) => !b.done);
-    this.bombers = this.bombers || [];
-    for (const bm of this.bombers) {
-      bm.life -= dt; bm.x += bm.dirX * 38 * dt; bm.z += bm.dirZ * 38 * dt;
-      bm.dropTimer -= dt;
-      bm.mesh.position.set(bm.x, bm.y, bm.z);
-      if (bm.dropTimer <= 0 && bm.life > 1) {
-        bm.dropTimer = 0.9; bm.dropped++;
-        const target = this.game.playerCar || this.game.player;
-        const bx = target ? lerp(bm.x, target.x, 0.55) : bm.x, bz = target ? lerp(bm.z, target.z, 0.55) : bm.z;
-        const bomb = { x: bx, y: bm.y - 4, z: bz, vy: -2, mesh: new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.6, 1.1), new THREE.MeshLambertMaterial({ color: 0x30363f, emissive: 0xff2200, emissiveIntensity: 0.4 })), done: false };
-        bomb.mesh.position.set(bx, bomb.y, bz); this.game.scene.add(bomb.mesh); this.bombs.push(bomb);
-      }
-    }
-    for (const bm of this.bombers) if (bm.life <= 0) this.game.scene.remove(bm.mesh);
-    this.bombers = this.bombers.filter((bm) => bm.life > 0);
-  }
-
-  spawnUfo() {
-    const p = this.playerPos;
-    const group = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.BoxGeometry(7, 1.4, 7), new THREE.MeshLambertMaterial({ color: 0x7be05a, emissive: 0x2a7a1e, emissiveIntensity: 0.5, flatShading: true }));
-    const dome = new THREE.Mesh(new THREE.BoxGeometry(3.6, 1.5, 3.6), new THREE.MeshLambertMaterial({ color: 0xbfe6ff, transparent: true, opacity: 0.75 }));
-    dome.position.y = 1.2; group.add(body); group.add(dome);
-    const lights = [];
-    for (let k = 0; k < 4; k++) {
-      const l = new THREE.Mesh(new THREE.BoxGeometry(1, 0.3, 1), new THREE.MeshBasicMaterial({ color: 0xff4bd8 }));
-      const a = (k / 4) * Math.PI * 2; l.position.set(Math.cos(a) * 3.2, 0, Math.sin(a) * 3.2); group.add(l); lights.push(l);
-    }
-    const beam = new THREE.Mesh(new THREE.ConeGeometry(3.4, 24, 12, 1, true), new THREE.MeshBasicMaterial({ color: 0x6bff6b, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false }));
-    beam.position.y = -12; group.add(beam);
-    group.position.set(p.x + 40, 26, p.z + 40); this.game.scene.add(group);
-    this.ufos.push({ group, beam, lights, x: group.position.x, z: group.position.z, y: 26, life: 26, fire: 1.5, phase: 0 });
-    this.game.toast('ALIEN-SCHIFF GEORTET!', 'alien');
-  }
-
-  updateUfos(dt, time) {
-    const target = this.game.playerCar || this.game.player;
-    for (const u of this.ufos) {
-      u.life -= dt; u.phase += dt;
-      const tx = target ? target.x : u.x, tz = target ? target.z : u.z;
-      u.x = lerp(u.x, tx + Math.sin(time * 0.7) * 16, Math.min(1, dt * 0.9));
-      u.z = lerp(u.z, tz + Math.cos(time * 0.6) * 16, Math.min(1, dt * 0.9));
-      u.group.position.set(u.x, u.y + Math.sin(time * 1.4) * 0.6, u.z);
-      u.group.rotation.y += dt * 0.9;
-      u.beam.material.opacity = 0.12 + Math.abs(Math.sin(time * 4)) * 0.16;
-      for (let k = 0; k < u.lights.length; k++) u.lights[k].material.color.setHex((Math.floor(time * 6) + k) % 2 ? 0xff4bd8 : 0x4bffee);
-      u.fire -= dt;
-      if (u.fire <= 0 && target) {
-        u.fire = 1.6;
-        this.game.audio?.zap();
-        if (dist2(u.x, u.z, target.x, target.z) < 10 && !this.game.playerCar?.airborne) {
-          this.game.playerCar?.damage(8, 'alien'); this.game.player?.damage?.(6);
-          this.game.shake(0.2); this.game.fx.sparks(target.x, 1, target.z, 8);
-        }
-      }
-    }
-    for (const u of this.ufos) if (u.life <= 0) this.game.scene.remove(u.group);
-    this.ufos = this.ufos.filter((u) => u.life > 0);
-  }
-
-  dropMine() {
-    const p = this.playerPos;
-    const car = this.game.playerCar;
-    const ahead = car ? 60 : 0;
-    const dirX = car ? Math.sin(car.heading) : 1, dirZ = car ? Math.cos(car.heading) : 1;
-    for (let k = 0; k < 3; k++) {
-      const x = p.x + dirX * (ahead + k * 22) + (Math.random() - 0.5) * 12;
-      const z = p.z + dirZ * (ahead + k * 22) + (Math.random() - 0.5) * 12;
-      if (this.game.world.isWater(x, z)) continue;
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.35, 1.4), new THREE.MeshLambertMaterial({ color: 0x3c434d, flatShading: true }));
-      const dot = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.2, 0.6), new THREE.MeshBasicMaterial({ color: 0xff2b2b }));
-      dot.position.y = 0.28; mesh.add(dot);
-      mesh.position.set(x, 0.16, z); this.game.scene.add(mesh);
-      this.mines.push({ mesh, x, z, life: 40, blink: Math.random() * 6 });
-    }
-  }
-
-  updateMines(dt, p) {
-    const car = this.game.playerCar;
-    for (const m of this.mines) {
-      m.life -= dt; m.blink += dt;
-      m.mesh.children[0].material.color.setHex(Math.sin(m.blink * 6) > 0 ? 0xff2b2b : 0x551111);
-      if (car && dist2(car.x, car.z, m.x, m.z) < 3.2) {
-        m.life = 0; car.damage(30, 'mine');
-        this.game.fx.explode(m.x, 0.4, m.z, 1.5); this.game.audio?.explosion(1); this.game.shake(0.5);
-      }
-    }
-    for (const m of this.mines) if (m.life <= 0) this.game.scene.remove(m.mesh);
-    this.mines = this.mines.filter((m) => m.life > 0);
-  }
-
-  clear() {
-    for (const u of this.units) { if (!u.destroyed) this.game.removeCar(u); }
-    for (const s of this.shells) this.game.scene.remove(s.mesh);
-    for (const b of this.bombs) this.game.scene.remove(b.mesh);
-    for (const bm of this.bombers || []) this.game.scene.remove(bm.mesh);
-    for (const u of this.ufos) this.game.scene.remove(u.group);
-    for (const m of this.mines) this.game.scene.remove(m.mesh);
-    this.units = []; this.shells = []; this.bombs = []; this.bombers = []; this.ufos = []; this.mines = [];
-    this.stars = 0; this.spawnTimer = 1.5; this.blockTimer = 9; this.airTimer = 8; this.ufoTimer = 22; this.mineTimer = 10;
-  }
-}
-
-export class TrafficManager {
-  constructor(game) {
-    this.game = game; this.cars = []; this.spawnTimer = 0.6; this.max = 16;
-  }
-  nodePos(node) { return this.game.world.roadNodePos(node.i, node.j); }
   update(dt) {
+    const game = this.game;
+    if (!game.running) return;
+    const p = game.getPlayerPos();
+    this.nearestSiren = 999;
     this.spawnTimer -= dt;
-    if (this.spawnTimer <= 0 && this.cars.length < this.max) {
-      this.spawnTimer = 0.9;
-      this.spawn();
+    this.roadblockTimer -= dt;
+    this.dropTimer -= dt;
+    this.mineTimer -= dt;
+    this.bomberTimer -= dt;
+    this.alienTimer -= dt;
+
+    const counts = this.targetCounts;
+
+    // spawn wanted forces
+    if (this.spawnTimer <= 0) {
+      this.spawnTimer = Math.max(0.7, 2.4 - game.stars * 0.12);
+      this.fillForces(counts, p);
     }
-    const p = this.game.playerCar || this.game.player || { x: 0, z: 0 };
+    this.cleanup();
+
+    // police cars drive & sirens
     for (const car of this.cars) {
-      if (car.destroyed) continue;
+      if (!car.alive) continue;
+      if (car.driver === 'player') continue;
       const d = Math.hypot(car.x - p.x, car.z - p.z);
-      if (d > 360) { this.removeCar(car); continue; }
-      this.drive(car, dt);
+      this.nearestSiren = Math.min(this.nearestSiren, d);
+      if (car.copDropped) {
+        car.aiInput = { steer: 0, throttle: 0, handbrake: true };
+        continue;
+      }
+      const stop = car.defId === 'tank' ? 42 : car.kind === 'boat' ? 8 : 5;
+      car.aiInput = chaseInput(car, p.x, p.z, { stopDist: stop });
+      // avoid driving into deep water
+      if (car.kind !== 'boat' && game.world.isWater(car.x + Math.sin(car.heading) * 8, car.z + Math.cos(car.heading) * 8)) {
+        car.aiInput = { steer: car.aiInput.steer, throttle: -0.6, handbrake: true };
+      }
+      if (car.defId === 'tank') {
+        car.tankFire = (car.tankFire || 2.5) - dt;
+        const dd = Math.hypot(car.x - p.x, car.z - p.z);
+        if (car.tankFire <= 0 && dd < 80 && dd > 10) {
+          car.tankFire = 4.2 - Math.min(1.6, game.stars * 0.12);
+          this.fireTankShell(car, p);
+        }
+      }
     }
-    this.cars = this.cars.filter((c) => !c.destroyed);
+
+    // cops on foot
+    this.copPressure = 0;
+    for (const cop of this.cops) {
+      if (!cop.alive) continue;
+      cop.update(dt);
+      const cd = Math.hypot(cop.x - p.x, cop.z - p.z);
+      if (cd < 3.4) this.copPressure += 1;
+    }
+    this.cops = this.cops.filter((c) => c.alive);
+
+    // helicopters
+    for (const heli of this.helis) this.updateHeli(heli, dt, p);
+    this.helis = this.helis.filter((h) => h.alive);
+
+    // tanks & custom vehicles shoot; handled above
+
+    // drop cops from heli
+    if (this.helis.length && this.dropTimer <= 0) {
+      this.dropTimer = Math.max(4.5, 9 - game.stars * 0.4);
+      if (game.stars >= 3 && this.cops.length < this.maxCops) {
+        const heli = this.helis[0];
+        this.spawnCop(heli.x, heli.z, true, heli.y);
+      }
+    }
+
+    // roadblocks
+    if (game.stars >= 2 && this.roadblockTimer <= 0) {
+      this.roadblockTimer = Math.max(9, 20 - game.stars);
+      this.spawnRoadblock(p);
+    }
+
+    // mines
+    if (game.stars >= 6 && this.mineTimer <= 0) {
+      this.mineTimer = 4.5;
+      this.spawnMine(p);
+    }
+    for (const m of this.mines) {
+      m.phase += dt * 4;
+      m.light.material.emissiveIntensity = 0.4 + Math.abs(Math.sin(m.phase)) * 1.4;
+      const md = Math.hypot(m.x - p.x, m.z - p.z);
+      if (md < 4.2) this.explodeMine(m);
+    }
+
+    // UFOs
+    if (game.stars >= 10 && this.alienTimer <= 0) {
+      this.alienTimer = Math.max(9, 20 - game.alienWaves * 2);
+      game.alienWaves++;
+      game.audio?.alien();
+      game.toast('👽 ALIEN-WELLE ' + game.alienWaves, 'bad');
+      this.spawnUfo(p);
+      if (game.alienWaves > 2) this.spawnUfo(p);
+    }
+    for (const u of this.ufos) this.updateUfo(u, dt, p);
+
+    // bombers
+    if (game.stars >= 9 && this.bomberTimer <= 0) {
+      this.bomberTimer = Math.max(14, 26 - game.stars);
+      this.spawnBomber(p);
+    }
+    this.updateBombers(dt, p);
+
+    // projectiles
+    this.updateProjectiles(dt, p);
+
+    // audio siren
+    game.audio?.setSiren(game.stars > 0, this.nearestSiren);
   }
-  spawn() {
-    const g = this.game.world;
-    const p = this.game.playerCar || this.game.player || { x: 0, z: 0 };
-    const keys = [...g.trafficLinks.keys()];
+
+  fillForces(counts, p) {
+    const game = this.game;
+    const police = this.cars.filter((c) => c.alive && c.defId === 'patrol').length;
+    const swat = this.cars.filter((c) => c.alive && c.defId === 'swat').length;
+    const hum = this.cars.filter((c) => c.alive && c.defId === 'humvee').length;
+    const tanks = this.cars.filter((c) => c.alive && c.defId === 'tank').length;
+    const boats = this.cars.filter((c) => c.alive && c.defId === 'policeboat').length;
+
+    const spawnCar = (defId, waterOk = false) => {
+      const pos = randomAround(game, p.x, p.z, 100, 160, waterOk);
+      const dx = p.x - pos.x, dz = p.z - pos.z;
+      const heading = Math.atan2(dx, dz);
+      const car = game.spawnAICar(defId, pos.x, pos.z, heading, { police: true });
+      if (car) this.cars.push(car);
+    };
+
+    if (police < counts.cars) spawnCar('patrol');
+    else if (swat < counts.swat) spawnCar('swat');
+    else if (hum < counts.humvee) spawnCar('humvee');
+    else if (tanks < counts.tanks) spawnCar('tank');
+    else if (boats < counts.boats) {
+      const cell = this.pickWaterSpot(p);
+      if (cell) {
+        const dx = p.x - cell.x, dz = p.z - cell.z;
+        const car = game.spawnAICar('policeboat', cell.x, cell.z, Math.atan2(dx, dz), { police: true });
+        if (car) this.cars.push(car);
+      }
+    } else if (this.helis.length < counts.helis) {
+      this.spawnHeli(p);
+    }
+  }
+
+  pickWaterSpot(p) {
+    const game = this.game;
+    const keys = [...game.world.waterCells];
     for (let k = 0; k < 20; k++) {
       const key = pick(keys);
+      if (!key) return null;
       const [i, j] = key.split(',').map(Number);
-      const pos = g.roadNodePos(i, j);
-      const d = Math.hypot(pos.x - p.x, pos.z - p.z);
-      if (d < 120 || d > 280) continue;
-      const links = g.trafficLinks.get(key);
-      const target = pick(links);
-      const heading = this.headingFor(i, j, target.i, target.j);
-      const car = this.game.makeCar(pick(['sedan', 'pickup', 'coupe', 'hotrod', 'van']), { x: pos.x, z: pos.z, heading, ai: 'traffic', enterable: true, parked: false });
-      car.aiNode = { i, j };
-      car.aiTarget = target;
-      car.aiWander = 0;
-      this.cars.push(car);
-      return car;
+      const c = game.world.cellCenter(i, j);
+      const d = Math.hypot(c.x - p.x, c.z - p.z);
+      if (d > 70 && d < 260) return c;
     }
     return null;
   }
-  headingFor(i, j, ti, tj) {
-    if (ti > i) return Math.PI / 2;
-    if (ti < i) return -Math.PI / 2;
-    if (tj > j) return 0;
-    return Math.PI;
+
+  spawnCop(x, z, fromAir = false, airY = 25) {
+    if (this.cops.length >= this.maxCops) return;
+    const cop = new Cop(this.game, x, z, fromAir, airY);
+    this.cops.push(cop);
   }
-  drive(car, dt) {
-    const g = this.game.world;
-    const target = g.roadNodePos(car.aiTarget.i, car.aiTarget.j);
-    car.aiWander = (car.aiWander || 0) + dt;
-    const desired = Math.atan2(target.x - car.x, target.z - car.z);
-    let steer = clamp(angleDiff(desired, car.heading) * 2, -1, 1);
-    let throttle = 0.75;
-    if (Math.hypot(target.x - car.x, target.z - car.z) < 14 || car.aiWander > 20) {
-      const links = g.trafficLinks.get(`${car.aiTarget.i},${car.aiTarget.j}`);
-      if (links?.length) {
-        car.aiNode = car.aiTarget;
-        car.aiTarget = pick(links);
-        car.aiWander = 0;
+
+  spawnHeli(p) {
+    const game = this.game;
+    const mesh = buildVehicleMesh('heli', 0x28334a);
+    const h = {
+      mesh, x: p.x - 120, z: p.z - 60, y: 30, health: 170, maxHealth: 170,
+      alive: true, phase: Math.random() * 6, fireTimer: 2, attack: game.stars >= 8,
+      spotlight: null,
+    };
+    const cone = new THREE.Mesh(
+      new THREE.ConeGeometry(8, 30, 12, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0xfff2b0, transparent: true, opacity: 0.1, side: THREE.DoubleSide, depthWrite: false })
+    );
+    const circle = new THREE.Mesh(
+      new THREE.CircleGeometry(7, 20),
+      new THREE.MeshBasicMaterial({ color: 0xfff3c4, transparent: true, opacity: 0.22, depthWrite: false })
+    );
+    circle.rotation.x = -Math.PI / 2;
+    h.spotlight = { cone, circle };
+    game.scene.add(cone, circle);
+    mesh.position.set(h.x, h.y, h.z);
+    game.scene.add(mesh);
+    this.helis.push(h);
+    game.audio?.heli();
+  }
+
+  updateHeli(h, dt, p) {
+    const game = this.game;
+    h.phase += dt * 0.4;
+    const targetY = 24;
+    const radius = 26;
+    const tx = p.x + Math.cos(h.phase) * radius;
+    const tz = p.z + Math.sin(h.phase) * radius;
+    const dx = tx - h.x, dz = tz - h.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > 1) {
+      h.x += (dx / dist) * Math.min(dist, 34 * dt);
+      h.z += (dz / dist) * Math.min(dist, 34 * dt);
+    }
+    h.y += (targetY - h.y) * Math.min(1, dt * 1.5);
+    h.mesh.position.set(h.x, h.y, h.z);
+    h.mesh.rotation.y = Math.atan2(p.x - h.x, p.z - h.z);
+    if (h.mesh.userData.rotor) h.mesh.userData.rotor.rotation.y += dt * 30;
+    if (h.mesh.userData.tailRotor) h.mesh.userData.tailRotor.rotation.x += dt * 30;
+
+    // spotlight
+    const groundY = 0.4;
+    h.spotlight.cone.position.set(h.x, h.y / 2, h.z);
+    h.spotlight.cone.scale.y = h.y / 30;
+    h.spotlight.circle.position.set(h.x, groundY, h.z);
+    h.spotlight.circle.scale.setScalar(1 + Math.sin(game.time * 3) * 0.08);
+
+    // attack helicopter fires at high stars
+    if (h.attack) {
+      h.fireTimer -= dt;
+      if (h.fireTimer <= 0) {
+        h.fireTimer = 2.4 - Math.min(1, game.stars * 0.05);
+        const from = new THREE.Vector3(h.x, h.y - 1, h.z);
+        const to = new THREE.Vector3(p.x, 1, p.z);
+        this.spawnProjectile(from, to, { speed: 70, damage: 11, team: 'enemy', color: 0xffe066, size: 0.16 });
+        game.audio?.shoot();
       }
     }
-    car.update(dt, { throttle, steer }, performance.now() / 1000);
-    if (car.speed < 2) car.aiStuck = (car.aiStuck || 0) + dt; else car.aiStuck = 0;
-    if (car.aiStuck > 1.2) { car.aiStuck = 0; car.aiWander = 21; }
-  }
-  removeCar(car) { this.game.removeCar(car); this.cars = this.cars.filter((c) => c !== car); }
-  clear() { for (const c of this.cars) this.game.removeCar(c); this.cars = []; }
-}
-
-export class SupplyHeli {
-  constructor(game) {
-    this.game = game; this.active = null; this.timer = 22; this.audioTimer = 0;
-  }
-  update(dt) {
-    this.timer -= dt;
-    if (!this.active && this.timer <= 0) { this.timer = 42; this.spawn(); }
-    if (!this.active) return;
-    const s = this.active;
-    s.life += dt;
-    const target = this.game.player;
-    const tx = target ? target.x : (this.game.playerCar?.x || 0);
-    const tz = target ? target.z : (this.game.playerCar?.z || 0);
-    s.x = lerp(s.x, tx + Math.sin(s.life * 0.5) * 26, Math.min(1, dt * 0.55));
-    s.z = lerp(s.z, tz + 34, Math.min(1, dt * 0.55));
-    s.group.position.set(s.x, s.y + Math.sin(s.life * 2) * 0.4, s.z);
-    s.group.rotation.y = Math.atan2(tx - s.x, tz - s.z);
-    if (s.group.userData.rotor) s.group.userData.rotor.rotation.y += dt * 24;
-    if (s.life > 2.5 && !s.dropped) {
-      s.dropped = true;
-      this.game.dropCrate(tx + (Math.random() - 0.5) * 26, tz + (Math.random() - 0.5) * 26);
+    if (Math.random() < dt * 10) {
+      game.fx.dust(h.x + (Math.random() - 0.5) * 8, 0.2, h.z + (Math.random() - 0.5) * 8, 0.6);
     }
-    if (s.life > 8) { this.game.scene.remove(s.group); this.active = null; }
-    this.audioTimer -= dt;
-    if (this.audioTimer <= 0 && this.game.audio && !this.game.audio.muted) { this.audioTimer = 1.4; this.game.audio.siren(0.15); }
   }
-  spawn() {
-    const p = this.game.playerCar || this.game.player || { x: 0, z: 0 };
-    const { buildVehicleMesh } = window.__smashy_vehicles || {};
-    const group = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.BoxGeometry(3.4, 2.2, 6), new THREE.MeshLambertMaterial({ color: 0xe9c46a, flatShading: true }));
-    const cabin = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.6, 2.6), new THREE.MeshLambertMaterial({ color: 0x33465e, flatShading: true }));
-    cabin.position.set(0, 1.1, 1); body.add(cabin);
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.8, 4), new THREE.MeshLambertMaterial({ color: 0xd9b45a })); tail.position.set(0, 0.6, -4.6); body.add(tail);
-    const rotor = new THREE.Mesh(new THREE.BoxGeometry(16, 0.18, 0.9), new THREE.MeshLambertMaterial({ color: 0x2b313a }));
-    rotor.position.y = 2.6; body.add(rotor);
-    group.add(body); group.userData.rotor = rotor;
-    group.position.set(p.x + 90, 34, p.z + 90); this.game.scene.add(group);
-    this.active = { group, x: p.x + 90, z: p.z + 90, y: 34, life: 0, dropped: false };
-    this.game.toast('Supply-Helikopter im Anflug!', 'good');
+
+  spawnRoadblock(p) {
+    const game = this.game;
+    const heading = game.playerCar ? game.playerCar.heading : 0;
+    const dist = 62 + Math.random() * 30;
+    const x = p.x + Math.sin(heading) * dist;
+    const z = p.z + Math.cos(heading) * dist;
+    if (game.world.isWater(x, z)) return;
+    let bad = false;
+    for (const s of game.world.nearestSolids(x, z, 12)) {
+      if (Math.abs(x - s.x) < s.hw + 8 && Math.abs(z - s.z) < s.hd + 8) bad = true;
+    }
+    if (bad) return;
+    const px = Math.cos(heading), pz = -Math.sin(heading);
+    game.audio?.sirenBlip();
+    game.toast('🚧 STRASSENSPERRE', 'bad');
+    const n = game.stars >= 4 ? 3 : 2;
+    for (let k = -(n - 1); k <= (n - 1); k++) {
+      if (k === 0 && Math.random() < 0.35) continue;
+      const car = game.spawnAICar('patrol', x + px * k * 4.4, z + pz * k * 4.4, heading + Math.PI / 2, { police: true, parked: true });
+      if (car) {
+        car.aiInput = { steer: 0, throttle: 0, handbrake: true };
+        car.copDropped = game.stars >= 3 && Math.random() < 0.5;
+        this.cars.push(car);
+        if (car.copDropped) this.spawnCop(car.x + (Math.random() - 0.5) * 6, car.z + (Math.random() - 0.5) * 6);
+      }
+    }
+    if (game.stars >= 4) {
+      const van = game.spawnAICar('swat', x, z + 10, heading + Math.PI / 2, { police: true });
+      if (van) this.cars.push(van);
+    }
   }
-  clear() { if (this.active) this.game.scene.remove(this.active.group); this.active = null; this.timer = 22; }
+
+  spawnMine(p) {
+    if (this.mines.length >= 8) return;
+    const heading = gameHeading(this.game) + (Math.random() - 0.5) * 0.8;
+    const dist = 30 + Math.random() * 45;
+    const x = p.x + Math.sin(heading) * dist;
+    const z = p.z + Math.cos(heading) * dist;
+    if (this.game.world.isWater(x, z)) return;
+    const g = new THREE.Group();
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.9, 0.35, 10), new THREE.MeshLambertMaterial({ color: 0x30363f, flatShading: true }));
+    const lightMat = new THREE.MeshLambertMaterial({ color: 0xff3b30, emissive: 0xff1a10 });
+    const light = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.3, 0.34), lightMat);
+    light.position.y = 0.32;
+    g.add(base, light);
+    g.position.set(x, 0.25, z);
+    this.game.scene.add(g);
+    this.mines.push({ x, z, light, mesh: g, phase: Math.random() * 6 });
+  }
+
+  explodeMine(m) {
+    if (m.dead) return;
+    m.dead = true;
+    this.game.fx.explode(m.x, 0.5, m.z, 1.2);
+    this.game.audio?.explosion(0.7);
+    this.game.shake(0.35);
+    this.game.damagePlayer(34, 'mine');
+    this.game.scene.remove(m.mesh);
+    this.mines = this.mines.filter((x) => x !== m);
+  }
+
+  spawnBomber(p) {
+    const game = this.game;
+    const mesh = buildVehicleMesh('plane', 0x394152);
+    mesh.scale.setScalar(1.4);
+    const fromLeft = Math.random() < 0.5;
+    const y = 62;
+    const startX = p.x + (fromLeft ? -320 : 320);
+    const b = {
+      mesh, x: startX, z: p.z + (Math.random() - 0.5) * 120, y,
+      vx: (fromLeft ? 1 : -1) * 42, alive: true, drops: 3, dropTimer: 0,
+    };
+    mesh.position.set(b.x, b.y, b.z);
+    mesh.rotation.y = b.vx > 0 ? Math.PI / 2 : -Math.PI / 2;
+    game.scene.add(mesh);
+    this.bombers.push(b);
+    game.toast('✈️ BOMBER IM ANFLUG', 'bad');
+    game.audio?.plane();
+  }
+
+  updateBombers(dt, p) {
+    const game = this.game;
+    for (const b of this.bombers) {
+      if (!b.alive) continue;
+      b.x += b.vx * dt;
+      b.mesh.position.set(b.x, b.y, b.z);
+      if (b.mesh.userData.rotor) b.mesh.userData.rotor.rotation.z += dt * 40;
+      b.dropTimer -= dt;
+      if (b.drops > 0 && Math.abs(b.x - p.x) < 55 && b.dropTimer <= 0) {
+        b.dropTimer = 0.55;
+        b.drops--;
+        this.dropBomb(b.x, b.z + 6, p);
+      }
+      if (Math.abs(b.x - p.x) > 420) {
+        b.alive = false;
+        game.scene.remove(b.mesh);
+      }
+    }
+    this.bombers = this.bombers.filter((b) => b.alive);
+
+    for (const bomb of this.bombs) {
+      if (bomb.dead) continue;
+      bomb.fuse -= dt;
+      bomb.mesh.position.y = bomb.y;
+      bomb.marker.rotation.z += dt * 3;
+      const s = 1 + Math.sin(bomb.fuse * 16) * 0.1;
+      bomb.marker.scale.setScalar(s);
+      if (bomb.fuse <= 0) {
+        bomb.dead = true;
+        game.fx.explode(bomb.x, 0.7, bomb.z, 2.2);
+        game.audio?.explosion(1.2);
+        game.shake(0.6);
+        game.scene.remove(bomb.mesh, bomb.marker);
+        const d = Math.hypot(bomb.x - p.x, bomb.z - p.z);
+        if (d < 15) game.damagePlayer(58 * (1 - d / 20) + 12, 'bomb');
+      }
+    }
+    this.bombs = this.bombs.filter((b) => !b.dead);
+  }
+
+  dropBomb(x, z, p) {
+    const game = this.game;
+    const mesh = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.8, 1.6), new THREE.MeshLambertMaterial({ color: 0x30363d, flatShading: true }));
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.2, 0.5), new THREE.MeshLambertMaterial({ color: 0x1d232b }));
+    fin.position.z = -0.7;
+    mesh.add(body, fin);
+    mesh.position.set(x, 55, z);
+    const marker = new THREE.Mesh(new THREE.RingGeometry(2.2, 2.8, 20), new THREE.MeshBasicMaterial({ color: 0xff3b30, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }));
+    marker.rotation.x = -Math.PI / 2;
+    marker.position.set(x, 0.3, z);
+    game.scene.add(mesh, marker);
+    this.bombs.push({ mesh, marker, x, z, y: 55, fuse: 2.1, dead: false });
+    game.audio?.whistle();
+  }
+
+  spawnUfo(p) {
+    const game = this.game;
+    const g = new THREE.Group();
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(4.6, 3.4, 1.1, 12), new THREE.MeshLambertMaterial({ color: 0x59417c, flatShading: true }));
+    disc.castShadow = true;
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(1.9, 10, 6, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshLambertMaterial({ color: 0x8ef7ff, emissive: 0x1b5f6f, transparent: true, opacity: 0.9, flatShading: true }));
+    dome.position.y = 0.7;
+    const ring = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, 0.22, 12), new THREE.MeshBasicMaterial({ color: 0x8b5cf6 }));
+    ring.position.y = -0.4;
+    g.add(disc, dome, ring);
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2;
+      const l = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.3, 0.5), new THREE.MeshBasicMaterial({ color: k % 2 ? 0xb06bff : 0x7ff7ff }));
+      l.position.set(Math.cos(a) * 3.9, -0.25, Math.sin(a) * 3.9);
+      g.add(l);
+    }
+    const beam = new THREE.Mesh(
+      new THREE.ConeGeometry(3.6, 18, 12, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0x9b5cff, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false })
+    );
+    beam.position.y = -9;
+    g.add(beam);
+    const u = {
+      mesh: g, x: p.x + 40, z: p.z + 40, y: 20, health: 300, maxHealth: 300,
+      alive: true, phase: Math.random() * 6.28, beamTimer: 3, beamOn: 0, beam,
+    };
+    g.position.set(u.x, u.y, u.z);
+    game.scene.add(g);
+    this.ufos.push(u);
+  }
+
+  updateUfo(u, dt, p) {
+    const game = this.game;
+    u.phase += dt * 0.55;
+    const tx = p.x + Math.cos(u.phase) * 24;
+    const tz = p.z + Math.sin(u.phase) * 24;
+    u.x += (tx - u.x) * Math.min(1, dt * 1.4);
+    u.z += (tz - u.z) * Math.min(1, dt * 1.4);
+    u.y = 19 + Math.sin(game.time * 1.5) * 1.6;
+    u.mesh.position.set(u.x, u.y, u.z);
+    u.mesh.rotation.y += dt * 0.7;
+    u.beamTimer -= dt;
+    if (u.beamTimer <= 0) {
+      u.beamTimer = 4.2;
+      u.beamOn = 2.2;
+      game.audio?.ufo();
+    }
+    if (u.beamOn > 0) {
+      u.beamOn -= dt;
+      u.beam.material.opacity = 0.35 + Math.sin(game.time * 20) * 0.1;
+      const d = Math.hypot(u.x - p.x, u.z - p.z);
+      if (d < 9) game.damagePlayer(30 * dt, 'alien');
+      if (Math.random() < dt * 8) game.fx.ember(u.x + (Math.random() - 0.5) * 4, u.y - 14, u.z + (Math.random() - 0.5) * 4);
+    } else {
+      u.beam.material.opacity = 0;
+    }
+    if (Math.random() < dt * 3) {
+      const to = new THREE.Vector3(p.x, 1, p.z);
+      this.spawnProjectile(new THREE.Vector3(u.x, u.y - 1, u.z), to, { speed: 34, damage: 13, team: 'enemy', color: 0x9b5cff, size: 0.35 });
+    }
+    if (u.health <= 0 && !u.dead) {
+      u.dead = true; u.alive = false;
+      game.fx.explode(u.x, u.y, u.z, 2.6);
+      game.audio?.explosion(1.4);
+      game.scene.remove(u.mesh);
+      game.score += 750;
+      game.money += 120;
+      game.addHeat(0.25);
+      game.toast('🛸 UFO ZERSTÖRT +$120', 'gold');
+    }
+  }
+
+  fireTankShell(tank, p) {
+    const game = this.game;
+    const from = new THREE.Vector3(tank.x + Math.sin(tank.heading) * 3, 1.3, tank.z + Math.cos(tank.heading) * 3);
+    const to = new THREE.Vector3(p.x, 1, p.z);
+    this.spawnProjectile(from, to, { speed: 44, damage: 46, team: 'enemy', color: 0xffa33b, size: 0.4, blast: 7 });
+    game.audio?.cannon();
+    game.fx.muzzle(from.x, from.y, from.z);
+    game.shake(0.14);
+  }
+
+  spawnProjectile(from, to, opts = {}) {
+    const color = opts.color || 0xffe066;
+    const size = opts.size || 0.2;
+    const mat = new THREE.MeshBasicMaterial({ color });
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(size, 6, 5), mat);
+    mesh.position.copy(from);
+    this.game.scene.add(mesh);
+    const dir = to.clone().sub(from).normalize();
+    const speed = opts.speed || 60;
+    this.projectiles.push({
+      mesh, x: from.x, y: from.y, z: from.z,
+      vx: dir.x * speed, vy: dir.y * speed, vz: dir.z * speed,
+      life: opts.life || 4, damage: opts.damage || 10,
+      team: opts.team || 'enemy', blast: opts.blast || 0, color,
+    });
+    if (opts.sound) this.game.audio?.shoot();
+  }
+
+  updateProjectiles(dt, p) {
+    const game = this.game;
+    for (const pr of this.projectiles) {
+      if (pr.dead) continue;
+      pr.life -= dt;
+      pr.x += pr.vx * dt;
+      pr.y += pr.vy * dt;
+      pr.z += pr.vz * dt;
+      if (pr.team !== 'player') pr.vy -= 6 * dt;
+      pr.mesh.position.set(pr.x, pr.y, pr.z);
+      if (pr.life <= 0 || pr.y < -1) {
+        pr.dead = true;
+        game.scene.remove(pr.mesh);
+        continue;
+      }
+      // hit buildings / props
+      let hitWorld = false;
+      for (const s of game.world.nearestSolids(pr.x, pr.z, 2)) {
+        if (Math.abs(pr.x - s.x) < s.hw && Math.abs(pr.z - s.z) < s.hd && pr.y < 20) { hitWorld = true; break; }
+      }
+      if (hitWorld) {
+        pr.dead = true;
+        game.scene.remove(pr.mesh);
+        game.fx.sparks(pr.x, pr.y, pr.z, 6);
+        if (pr.blast) this.blastAt(pr.x, pr.z, pr.blast, pr.damage * 0.6);
+        continue;
+      }
+      // hit player
+      if (pr.team !== 'player') {
+        const d = Math.hypot(pr.x - p.x, pr.z - p.z);
+        if (d < 2.6 && Math.abs(pr.y - 1) < 3) {
+          pr.dead = true;
+          game.scene.remove(pr.mesh);
+          game.fx.sparks(pr.x, pr.y, pr.z, 8);
+          if (pr.blast) this.blastAt(pr.x, pr.z, pr.blast, pr.damage);
+          else game.damagePlayer(pr.damage, 'shot');
+          game.shake(0.2);
+          continue;
+        }
+      } else {
+        // player shell hits police
+        for (const car of game.cars) {
+          if (!car.alive || !car.isPolice || car.driver === 'player') continue;
+          const d = Math.hypot(pr.x - car.x, pr.z - car.z);
+          if (d < 2.8) {
+            pr.dead = true;
+            game.scene.remove(pr.mesh);
+            car.damage(pr.damage, 'shell');
+            this.blastAt(pr.x, pr.z, pr.blast || 6, pr.damage * 0.7);
+            break;
+          }
+        }
+        if (!pr.dead) {
+          for (const h of this.helis) {
+            if (!h.alive) continue;
+            if (Math.hypot(pr.x - h.x, pr.z - h.z) < 4 && Math.abs(pr.y - h.y) < 4) {
+              pr.dead = true;
+              game.scene.remove(pr.mesh);
+              h.health -= pr.damage;
+              game.fx.explode(pr.x, pr.y, pr.z, 1.2);
+              if (h.health <= 0) {
+                h.alive = false;
+                game.fx.explode(h.x, h.y, h.z, 2.4);
+                game.scene.remove(h.mesh, h.spotlight.cone, h.spotlight.circle);
+                game.score += 500;
+                game.money += 80;
+                game.toast('🚁 HUBSCHRAUBER ABGESCHOSSEN +$80', 'gold');
+              }
+              break;
+            }
+          }
+        }
+        if (!pr.dead) {
+          for (const u of this.ufos) {
+            if (!u.alive) continue;
+            if (Math.hypot(pr.x - u.x, pr.z - u.z) < 5 && Math.abs(pr.y - u.y) < 5) {
+              pr.dead = true;
+              game.scene.remove(pr.mesh);
+              u.health -= pr.damage;
+              game.fx.sparks(pr.x, pr.y, pr.z, 10);
+              break;
+            }
+          }
+        }
+      }
+      if (pr.team === 'enemy' && Math.random() < dt * 30) game.fx.smoke(pr.x, pr.y, pr.z, 0.25, 0x8a8a8a, 0.4);
+    }
+    this.projectiles = this.projectiles.filter((x) => !x.dead);
+  }
+
+  blastAt(x, z, radius, damage) {
+    const game = this.game;
+    game.fx.explode(x, 0.6, z, Math.min(2, radius / 4));
+    game.audio?.explosion(0.8);
+    game.shake(0.3);
+    const p = game.getPlayerPos();
+    const d = Math.hypot(x - p.x, z - p.z);
+    if (d < radius) game.damagePlayer(damage * (1 - d / radius), 'blast');
+    for (const s of game.world.nearestProps(x, z, radius)) {
+      if (Math.random() < 0.6) game.world.breakProp(s, (pp, colors) => game.onSmash(pp, colors, true));
+    }
+  }
+
+  cleanup() {
+    const game = this.game;
+    for (const car of this.cars) {
+      if (!car.alive) continue;
+      const d = Math.hypot(car.x - game.getPlayerPos().x, car.z - game.getPlayerPos().z);
+      if (d > 430) {
+        car.alive = false;
+        game.despawnCar(car);
+      }
+    }
+    this.cars = this.cars.filter((c) => c.alive);
+    this.helis = this.helis.filter((h) => h.alive);
+    this.ufos = this.ufos.filter((u) => u.alive);
+  }
+
+  dispose() {
+    for (const c of this.cars) if (c.alive) this.game.despawnCar(c);
+    for (const cop of this.cops) cop.dispose();
+    for (const h of this.helis) this.game.scene.remove(h.mesh, h.spotlight.cone, h.spotlight.circle);
+    for (const u of this.ufos) this.game.scene.remove(u.mesh);
+    for (const b of this.bombers) this.game.scene.remove(b.mesh);
+    for (const b of this.bombs) this.game.scene.remove(b.mesh, b.marker);
+    for (const m of this.mines) this.game.scene.remove(m.mesh);
+    for (const p of this.projectiles) this.game.scene.remove(p.mesh);
+    this.cars = []; this.cops = []; this.helis = []; this.ufos = [];
+    this.bombers = []; this.bombs = []; this.mines = []; this.projectiles = [];
+  }
 }
 
-function dummy() {}
+function gameHeading(game) {
+  return game.playerCar ? game.playerCar.heading : game.playerChar?.heading || 0;
+}
+
+/* =========================================================
+   Cop on foot
+   ========================================================= */
+class Cop {
+  constructor(game, x, z, fromAir = false, airY = 25) {
+    this.game = game;
+    this.x = x; this.z = z;
+    this.y = fromAir ? airY : 0;
+    this.alive = true;
+    this.health = 34;
+    this.phase = Math.random() * 6;
+    this.stride = 0;
+    this.group = buildCharacter(0x1d3f8f, 0x14264d);
+    // badge
+    const badge = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 0.04), new THREE.MeshBasicMaterial({ color: 0xffc61a }));
+    badge.position.set(0.16, 1.16, 0.2);
+    this.group.add(badge);
+    this.group.position.set(x, this.y, z);
+    game.scene.add(this.group);
+
+    this.chute = null;
+    if (fromAir) {
+      const chute = new THREE.Mesh(
+        new THREE.ConeGeometry(1.8, 1.2, 8, 1, true),
+        new THREE.MeshLambertMaterial({ color: 0x2d6bff, side: THREE.DoubleSide, flatShading: true })
+      );
+      chute.position.y = 3;
+      this.group.add(chute);
+      this.chute = chute;
+    }
+  }
+
+  update(dt) {
+    const game = this.game;
+    const p = game.getPlayerPos();
+    if (this.y > 0.05) {
+      this.y = Math.max(0, this.y - dt * 7);
+      this.group.position.set(this.x, this.y, this.z);
+      if (this.y <= 0.05) {
+        if (this.chute) { this.group.remove(this.chute); this.chute = null; }
+        game.fx.dust(this.x, 0.2, this.z, 0.8);
+      }
+      // drift toward player while falling
+      this.group.rotation.y = Math.atan2(p.x - this.x, p.z - this.z);
+      return;
+    }
+    const dx = p.x - this.x, dz = p.z - this.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 1.5) {
+      const sp = d > 30 ? 9 : 7;
+      this.x += (dx / d) * sp * dt;
+      this.z += (dz / d) * sp * dt;
+      this.stride += dt * 13;
+      this.group.rotation.y = Math.atan2(dx, dz);
+      animateCharacter(this.group, this.stride, 8);
+      this.group.position.set(this.x, 0, this.z);
+    }
+    if (Math.random() < dt * 2) game.fx.dust(this.x, 0.1, this.z, 0.3);
+  }
+
+  dispose() {
+    this.game.scene.remove(this.group);
+  }
+}
+
+/* =========================================================
+   Traffic
+   ========================================================= */
+export class TrafficManager {
+  constructor(game, count = 12) {
+    this.game = game;
+    this.cars = [];
+    this.count = count;
+    this.spawnTimer = 0;
+    for (let i = 0; i < count; i++) this.spawnOne(true);
+  }
+
+  randomNode() {
+    const keys = [...this.game.world.trafficLinks.keys()];
+    const key = pick(keys);
+    if (!key) return null;
+    const [i, j] = key.split(',').map(Number);
+    return { i, j };
+  }
+
+  spawnOne(anywhere = false) {
+    const game = this.game;
+    const node = this.randomNode();
+    if (!node) return;
+    let links = game.world.trafficLinks.get(`${node.i},${node.j}`);
+    if (!links || !links.length) return;
+    const next = pick(links);
+    const a = game.world.roadNodePos(node.i, node.j);
+    const b = game.world.roadNodePos(next.i, next.j);
+    if (game.world.isWater(a.x, a.z)) return;
+    // spawn near player if the road is far away
+    if (!anywhere) {
+      const p = game.getPlayerPos();
+      if (Math.hypot(a.x - p.x, a.z - p.z) > 300) return;
+    }
+    const heading = Math.atan2(b.x - a.x, b.z - a.z);
+    const car = game.spawnAICar('traffic', a.x, a.z, heading, {
+      color: pick([0x9aa5b1, 0x6b7280, 0xd1c7b0, 0x5b7fa6, 0xb46b5a, 0x4d8b6f, 0xd6a35c, 0x8a8fa3, 0xe8e2d4]),
+    });
+    if (!car) return;
+    car.traffic = { target: next, node: { ...node } };
+    // initial lane offset
+    car.x += Math.cos(heading) * 4.2 * (Math.random() < 2 ? 1 : 1);
+    car.z -= Math.sin(heading) * 4.2;
+    this.cars.push(car);
+  }
+
+  update(dt) {
+    const game = this.game;
+    if (!game.running) return;
+    this.spawnTimer -= dt;
+    if (this.spawnTimer <= 0) {
+      this.spawnTimer = 2.5;
+      if (this.cars.filter((c) => c.alive).length < this.count) this.spawnOne(false);
+    }
+    for (const car of this.cars) {
+      if (!car.alive) continue;
+      if (car.driver === 'player') continue;
+      if (!car.traffic) continue;
+      const node = car.traffic.target;
+      const pos = game.world.roadNodePos(node.i, node.j);
+      const dx = pos.x - car.x, dz = pos.z - car.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 9) {
+        // choose next
+        const links = game.world.trafficLinks.get(`${node.i},${node.j}`);
+        if (links && links.length) {
+          const options = links.filter((l) => !(l.i === car.traffic.node.i && l.j === car.traffic.node.j));
+          const next = pick(options.length ? options : links);
+          car.traffic.node = node;
+          car.traffic.target = next;
+        }
+      }
+      const t = car.traffic.target;
+      const tp = game.world.roadNodePos(t.i, t.j);
+      const desired = Math.atan2(tp.x - car.x, tp.z - car.z);
+      const diff = angleDiff(car.heading, desired);
+      // lane offset to the right
+      const laneX = -Math.cos(desired) * 4.2;
+      const laneZ = Math.sin(desired) * 4.2;
+      const targetDist = Math.hypot(tp.x + laneX - car.x, tp.z + laneZ - car.z);
+      const steer = clamp(diff * 2.5, -1, 1);
+      car.aiInput = {
+        steer,
+        throttle: targetDist < 30 ? 0.45 : 0.8,
+        handbrake: Math.abs(diff) > 1.0 && car.speed > 14,
+      };
+      // brake for obstacles ahead
+      const p = game.getPlayerPos();
+      const pd = Math.hypot(p.x - car.x, p.z - car.z);
+      if (pd < 7) car.aiInput.throttle = -0.4;
+    }
+    this.cars = this.cars.filter((c) => c.alive);
+    this.cars = this.cars.filter((c) => Math.hypot(c.x - game.getPlayerPos().x, c.z - game.getPlayerPos().z) < 380);
+  }
+
+  dispose() {
+    for (const c of this.cars) if (c.alive) this.game.despawnCar(c);
+    this.cars = [];
+  }
+}
+
+/* =========================================================
+   Supply helicopter
+   ========================================================= */
+export class SupplyHeli {
+  constructor(game, x, z, item) {
+    this.game = game;
+    this.item = item;
+    this.x = x - 240;
+    this.z = z + 120;
+    this.y = 42;
+    this.tx = x;
+    this.tz = z;
+    this.state = 'incoming';
+    this.mesh = buildVehicleMesh('heli', 0xffc61a);
+    this.mesh.scale.setScalar(0.9);
+    this.mesh.position.set(this.x, this.y, this.z);
+    game.scene.add(this.mesh);
+    this.crate = null;
+    this.signal = 0;
+    this.alive = true;
+  }
+
+  update(dt, t) {
+    if (!this.alive) return;
+    this.signal += dt;
+    if (this.mesh.userData.rotor) this.mesh.userData.rotor.rotation.y += dt * 24;
+    if (this.mesh.userData.tailRotor) this.mesh.userData.tailRotor.rotation.x += dt * 26;
+    if (this.state === 'incoming') {
+      const dx = this.tx - this.x, dz = this.tz - this.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 4) {
+        this.x += (dx / d) * 52 * dt;
+        this.z += (dz / d) * 52 * dt;
+      } else {
+        this.state = 'drop';
+        this.crate = new (this.game.SupplyCrateClass)(this.game, this.tx, this.tz, this.item);
+        this.game.crates.push(this.crate);
+        this.game.audio?.land();
+        this.game.toast('📦 SUPPLY-DROP ABGEWORFEN', 'good');
+      }
+    } else {
+      this.state = 'leaving';
+      this.z -= 46 * dt;
+      this.y += 8 * dt;
+      if (this.y > 90) {
+        this.alive = false;
+        this.game.scene.remove(this.mesh);
+      }
+    }
+    this.mesh.position.set(this.x, this.y, this.z);
+    this.mesh.rotation.y = Math.atan2(this.tx - this.x, this.tz - this.z);
+    this.mesh.rotation.z = Math.sin(t * 2) * 0.03;
+  }
+
+  dispose() {
+    this.game.scene.remove(this.mesh);
+  }
+}
