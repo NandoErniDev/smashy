@@ -303,7 +303,7 @@ class Game {
     const color = this.save.paints[id] ?? def.color;
     const sp = this.world.spawn;
     this.playerCar = new Car(this, id, {
-      x: sp.x, z: sp.z, heading: 0, color, stats,
+      x: sp.x, z: sp.z, heading: Math.PI, color, stats,
       isPlayer: true, enterable: false,
     });
     this.playerCar.driver = 'player';
@@ -716,7 +716,7 @@ class Game {
 
   /* =========================================================
      Items & combat
-  ========================================================= */
+     ========================================================= */
   grantItem(item) {
     this.stats.items++;
     this.audio.item();
@@ -1060,14 +1060,17 @@ class Game {
     // player
     if (this.playerCar) {
       const car = this.playerCar;
+      // positive heading turns counter-clockwise on screen, so the right key
+      // must lower it; the AI keeps the unmodified world-angle input
+      const steer = -input.steer;
       let inp;
       if (car.kind === 'heli') {
-        inp = { steer: input.steer, throttle: 1, ascend: input.up, descend: input.down };
+        inp = { steer, throttle: 1, ascend: input.up, descend: input.down };
       } else if (car.kind === 'plane') {
-        inp = { steer: input.steer, throttle: 1, ascend: input.up, descend: input.down };
+        inp = { steer, throttle: 1, ascend: input.up, descend: input.down };
       } else {
         const braking = input.down || (input.left && input.right);
-        inp = { steer: input.steer, throttle: braking ? -1 : 1, handbrake: input.space && !input.down };
+        inp = { steer, throttle: braking ? -1 : 1, handbrake: input.space && !input.down };
       }
       car.update(dt, inp, this.time);
       this.playerPos = { x: car.x, z: car.z };
