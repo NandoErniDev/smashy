@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#0d1220" />
+<meta name="description" content="Smash Rush: Wanted – Voxel-Open-World-Chase mit Polizei, Panzern, Booten und Helikoptern. Fahre, steige aus, kapere alles." />
+<title>SMASH RUSH: WANTED — Voxel Chase</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Bungee&family=Rubik:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="css/style.css" />
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app">
+  <canvas id="game" aria-label="Spielansicht"></canvas>
+
+  <div id="hud" class="hidden" aria-live="polite">
+    <div class="hud-top">
+      <div class="stat-card score-card">
+        <span class="label">SCORE</span>
+        <b id="hudScore">0</b>
+        <span class="sub">BEST <i id="hudBest">0</i></span>
+      </div>
+      <div id="wanted" class="wanted">
+        <div class="wanted-label">WANTED</div>
+        <div id="wantedStars" class="stars"></div>
+        <div id="wantedSub" class="wanted-sub">KEINE FAHNDUNG</div>
+      </div>
+      <div class="top-right">
+        <div class="minimap-wrap">
+          <canvas id="minimap" width="320" height="320"></canvas>
+          <div class="minimap-ring"></div>
+          <div id="minimapZone" class="minimap-zone">CITY</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="missionCard" class="mission-card">
+      <div class="mission-head"><span>MISSION</span><b id="missionReward">+$250</b></div>
+      <div id="missionText">Zerstöre 8 Objekte</div>
+      <div class="mission-bar"><i id="missionFill"></i></div>
+      <div id="missionProg" class="mission-prog">0 / 8</div>
+    </div>
+
+    <div class="hud-bottom-left">
+      <div class="cash-card"><span>$</span><b id="hudMoney">0</b></div>
+      <div class="bars">
+        <div class="bar"><span>ARMOR</span><div class="bar-track"><i id="barVehicle"></i></div></div>
+        <div class="bar health"><span>YOU</span><div class="bar-track"><i id="barPlayer"></i></div></div>
+      </div>
+      <div class="speedo"><b id="hudSpeed">0</b><span>KM/H</span></div>
+      <div id="inventory" class="inventory hidden">
+        <div class="inv-icon" id="invIcon">⚡</div>
+        <div class="inv-copy"><b id="invName">BOOST</b><span>Q einsetzen</span></div>
+      </div>
+    </div>
+
+    <div class="hud-bottom-right">
+      <div class="hud-keys">
+        <span><kbd>A</kbd><kbd>D</kbd> lenken</span>
+        <span><kbd>S</kbd> bremsen</span>
+        <span><kbd>SPACE</kbd> driften</span>
+        <span><kbd>E</kbd> ein/aussteigen</span>
+      </div>
+      <div class="hud-actions">
+        <button id="btnMap" class="hud-btn ghost" title="Karte (M)">MAP</button>
+        <button id="btnPause" class="hud-btn ghost" title="Pause (ESC)" aria-label="Pause">❚❚</button>
+        <button id="btnItem" class="hud-btn ghost hidden" title="Item (Q)">ITEM <kbd>Q</kbd></button>
+        <button id="btnExit" class="hud-btn" title="Aussteigen (E)">AUSSTEIGEN <kbd>E</kbd></button>
+      </div>
+    </div>
+
+    <div id="touchPad" class="touch-pad hidden">
+      <button class="tbtn" data-steer="-1" aria-label="Links">◀</button>
+      <button class="tbtn" data-steer="1" aria-label="Rechts">▶</button>
+      <div class="touch-mid">
+        <button id="tup" class="tbtn small" aria-label="Vorwärts">▲</button>
+        <button id="tdown" class="tbtn small" aria-label="Rückwärts">▼</button>
+        <button id="tbrake" class="tbtn small" aria-label="Bremse">BRMS</button>
+        <button id="titem" class="tbtn small" aria-label="Item">ITEM</button>
+      </div>
+    </div>
+
+    <div id="bustWarning" class="bust-warning hidden">BUSTED IN <b>2.0</b>s</div>
+    <div id="itemBanner" class="item-banner hidden"></div>
+    <div id="toasts" class="toasts"></div>
+    <div id="starBurst" class="star-burst"></div>
+    <div id="damageFlash" class="damage-flash"></div>
+  </div>
+
+  <section id="menu" class="screen menu-screen">
+    <div class="menu-grad"></div>
+    <div class="menu-grid-lines"></div>
+    <div class="menu-wrap">
+      <div class="menu-panel">
+        <div class="brand">
+          <div class="brand-kicker">OPEN WORLD · VOXEL CHASE</div>
+          <div class="brand-title">SMASH<span>RUSH</span></div>
+          <div class="brand-wanted"><span class="wanted-word">WANTED</span><span class="brand-plus">×</span></div>
+          <p class="brand-copy">Fahr los. Zerstöre alles. Steig aus. Klau den Panzer. Überlebe die Jagd.</p>
+        </div>
+        <div class="menu-actions">
+          <button id="btnPlay" class="big-btn play-btn">
+            <span class="bb-main">PLAY</span>
+            <span class="bb-sub">Run starten</span>
+            <span class="bb-shine"></span>
+          </button>
+          <div class="menu-row">
+            <button id="btnGarage" class="big-btn ghost-btn">
+              <span class="bb-main">GARAGE</span>
+              <span class="bb-sub">Fahrzeuge &amp; Tuning</span>
+            </button>
+            <button id="btnMuteMenu" class="icon-btn" aria-label="Ton umschalten"><span class="sound-ico">♪</span></button>
+          </div>
+        </div>
+        <div class="wallet-row">
+          <div class="wallet"><span>CASH</span><b id="menuMoney">$0</b></div>
+          <div class="wallet"><span>HIGHSCORE</span><b id="menuBest">0</b></div>
+          <div class="wallet small"><span>RUNS</span><b id="menuRuns">0</b></div>
+        </div>
+      </div>
+      <aside class="menu-side">
+        <div class="hint-card">
+          <h3>SO FUNKTIONIERT'S</h3>
+          <ul class="keys">
+            <li><span class="keycaps"><kbd>A</kbd><kbd>D</kbd></span> Lenken</li>
+            <li><span class="keycaps"><kbd>S</kbd></span> Bremsen / Rückwärts</li>
+            <li><span class="keycaps"><kbd>SPACE</kbd></span> Drift</li>
+            <li><span class="keycaps"><kbd>E</kbd></span> Aussteigen / Einsteigen</li>
+            <li><span class="keycaps"><kbd>Q</kbd></span> Item benutzen</li>
+            <li><span class="keycaps"><kbd>M</kbd><kbd>ESC</kbd></span> Karte / Pause</li>
+          </ul>
+        </div>
+        <div class="hint-card alt">
+          <h3>DIE REGELN</h3>
+          <p>Sammle Geld. Je mehr Chaos, desto mehr Sterne. Ab Stern 3 kommen SWAT und Helikopter. Ab Stern 7 Panzer. Ab Stern 10 Aliens.</p>
+        </div>
+        <div class="menu-foot">Original Voxel-Hommage · Three.js · Web Audio</div>
+      </aside>
+    </div>
+  </section>
+
+  <section id="garage" class="screen garage-screen hidden">
+    <div class="garage-top">
+      <button id="btnGarageBack" class="pill-btn">← ZURÜCK</button>
+      <div class="garage-title">GARAGE</div>
+      <div class="garage-cash">$<b id="garageMoney">0</b></div>
+    </div>
+    <div class="garage-body">
+      <div class="car-list" id="carList"></div>
+      <aside class="car-detail">
+        <div class="detail-head">
+          <span id="detailType" class="detail-type">CAR</span>
+          <h2 id="detailName">Street Sedan</h2>
+          <p id="detailDesc">Ausgewogen. Der Klassiker für den Anfang.</p>
+        </div>
+        <div class="stat-rows">
+          <div class="stat-row"><span>SPEED</span><div class="stat-track"><i id="statSpeed"></i></div></div>
+          <div class="stat-row"><span>ACCEL</span><div class="stat-track"><i id="statAccel"></i></div></div>
+          <div class="stat-row"><span>GRIP</span><div class="stat-track"><i id="statHandling"></i></div></div>
+          <div class="stat-row"><span>ARMOR</span><div class="stat-track"><i id="statHealth"></i></div></div>
+        </div>
+        <div class="tune-block">
+          <div class="tune-row"><span>ENGINE</span><div class="pips" id="upgEngine"></div><button class="mini-btn" data-upgrade="engine">+</button></div>
+          <div class="tune-row"><span>HANDLING</span><div class="pips" id="upgHandling"></div><button class="mini-btn" data-upgrade="handling">+</button></div>
+          <div class="tune-row"><span>ARMOR</span><div class="pips" id="upgArmor"></div><button class="mini-btn" data-upgrade="armor">+</button></div>
+        </div>
+        <div class="tune-block">
+          <div class="tune-row"><span>FARBE</span><div class="swatches" id="colorSwatches"></div></div>
+        </div>
+        <div class="detail-foot">
+          <div class="price-tag" id="detailPrice">GRATIS</div>
+          <button id="btnSelect" class="big-btn select-btn"><span class="bb-main">AUSWÄHLEN</span></button>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <section id="pause" class="screen pause-screen hidden">
+    <div class="modal">
+      <div class="modal-kicker">PAUSE</div>
+      <h2>Kurze Verschnaufpause.</h2>
+      <div class="pause-stats">
+        <div><span>SCORE</span><b id="pauseScore">0</b></div>
+        <div><span>CASH</span><b id="pauseMoney">0</b></div>
+        <div><span>STARS</span><b id="pauseStars">0</b></div>
+      </div>
+      <div class="modal-actions">
+        <button id="btnResume" class="big-btn play-btn"><span class="bb-main">WEITER</span><span class="bb-sub">Zurück in die Jagd</span></button>
+        <button id="btnPauseMap" class="pill-btn">KARTE</button>
+        <button id="btnPauseMute" class="pill-btn">SOUND: AN</button>
+        <button id="btnRestart" class="pill-btn danger">NEU STARTEN</button>
+        <button id="btnQuit" class="pill-btn">HAUPTMENÜ</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="over" class="screen over-screen hidden">
+    <div class="modal over-modal">
+      <div id="overKicker" class="modal-kicker">RUN BEENDET</div>
+      <h2 id="overTitle" class="over-title">WASTED</h2>
+      <p id="overCopy">Dein Fahrzeug ist explodiert. Die Jagd war zu viel.</p>
+      <div class="over-score">
+        <span>SCORE</span>
+        <b id="overScore">0</b>
+        <em id="overBest">NEUER REKORD</em>
+      </div>
+      <div class="over-grid">
+        <div><span>CASH VERDIENT</span><b id="overCash">+$0</b></div>
+        <div><span>MAX STAR</span><b id="overStars">1</b></div>
+        <div><span>DISTANZ</span><b id="overDist">0 km</b></div>
+        <div><span>SMASHES</span><b id="overSmashes">0</b></div>
+      </div>
+      <div class="modal-actions row">
+        <button id="btnRetry" class="big-btn play-btn"><span class="bb-main">NOCHMAL</span><span class="bb-sub">Neue Stadt, neue Jagd</span></button>
+        <button id="btnOverGarage" class="pill-btn">GARAGE</button>
+        <button id="btnOverMenu" class="pill-btn">MENÜ</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="mapScreen" class="screen map-screen hidden">
+    <div class="map-head">
+      <div><div class="modal-kicker">STADTPLAN</div><h2>Smash City</h2></div>
+      <button id="btnMapClose" class="pill-btn">SCHLIESSEN <kbd>M</kbd></button>
+    </div>
+    <div class="map-frame">
+      <canvas id="bigMap" width="1200" height="1200"></canvas>
+      <div class="map-legend">
+        <span><i class="dot yellow"></i>Du</span>
+        <span><i class="dot red"></i>Polizei</span>
+        <span><i class="dot green"></i>Geld</span>
+        <span><i class="dot blue"></i>Wasser</span>
+        <span><i class="dot orange"></i>Rampen</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="loading" class="loading-screen">
+    <div class="load-wrap">
+      <div class="load-logo">SMASH<span>RUSH</span></div>
+      <div class="load-bar"><i id="loadFill"></i></div>
+      <div id="loadText" class="load-text">Baue die Stadt…</div>
+    </div>
+  </section>
+
+  <div id="rotateHint" class="rotate-hint hidden">Für die beste Sicht: Gerät quer halten.</div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
