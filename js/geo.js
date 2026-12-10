@@ -34,7 +34,13 @@ export function mergeAll(geos) {
     if (!g.attributes.uv) { const n = g.attributes.position.count; g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2)); }
     if (!g.attributes.color) paint(g, 0xffffff);
   }
-  return mergeGeometries(clean, false);
+  const merged = mergeGeometries(clean, false);
+  if (!merged) {
+    // Fallback: merge only compatible indexed geometries
+    const indexed = clean.filter((g) => g.index);
+    if (indexed.length) return mergeGeometries(indexed, false);
+  }
+  return merged;
 }
 export function quad(w, d, color, x = 0, y = 0, z = 0, ry = 0) {
   const g = new THREE.PlaneGeometry(w, d);
@@ -78,6 +84,7 @@ export function rampGeo(width, length, height, color) {
   const pos = new Float32Array(verts.length);
   for (let i = 0; i < verts.length; i++) pos[i] = verts[i];
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setIndex(Array.from({ length: verts.length / 3 }, (_, i) => i));
   g.computeVertexNormals();
   paint(g, color);
   return g;
